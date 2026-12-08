@@ -37,7 +37,7 @@ export class LocalBargeInController {
     this.headIndex = 0;
   }
 
-  evaluateFrame(pcm16Mono, speakerIds) {
+  evaluateFrame(pcm16Mono, userId) {
     if (!this.bargeInMode) {
       return { action: 'pass' };
     }
@@ -47,9 +47,9 @@ export class LocalBargeInController {
 
     // Circular buffer logic instead of array.shift()
     if (this.preRollChunks.length < maxPreRollChunks) {
-      this.preRollChunks.push({ pcm16Mono, speakerIds });
+      this.preRollChunks.push(pcm16Mono);
     } else {
-      this.preRollChunks[this.headIndex] = { pcm16Mono, speakerIds };
+      this.preRollChunks[this.headIndex] = pcm16Mono;
       this.headIndex = (this.headIndex + 1) % maxPreRollChunks;
     }
 
@@ -74,7 +74,7 @@ export class LocalBargeInController {
 
     this.log(
       'voice',
-      `Qualified barge-in from ${formatSpeakerIds(speakerIds)} (rms=${Math.round(rms)}, frames=${frames})`,
+      `Qualified barge-in from ${userId} (rms=${Math.round(rms)}, frames=${frames})`,
     );
 
     return {
@@ -84,10 +84,4 @@ export class LocalBargeInController {
       frames,
     };
   }
-}
-
-function formatSpeakerIds(speakerIds) {
-  const uniqueSpeakerIds = [...new Set(speakerIds)].filter(Boolean);
-  if (uniqueSpeakerIds.length === 0) return 'unknown';
-  return uniqueSpeakerIds.join(' + ');
 }

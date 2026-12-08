@@ -42,70 +42,64 @@ export function discordPcm48StereoToGemini16Mono(pcm48Stereo) {
   return out;
 }
 
-/**
- * Convert Gemini PCM (24 kHz, mono, 16-bit LE) to Discord PCM (48 kHz, stereo, 16-bit LE).
- * This duplicates each time sample 2x and writes the same sample to both channels.
- *
- * @param {Buffer} pcm24Mono
- * @returns {Buffer}
- */
-export function gemini24MonoToDiscord48Stereo(pcm24Mono) {
-  const inputSamples = Math.floor(pcm24Mono.length / PCM_BYTES_PER_SAMPLE);
-  const out = Buffer.allocUnsafe(inputSamples * 8);
+const PLAYBACK_FILTER_TAPS = 64;
+const PLAYBACK_FILTER_PHASE_TAPS = PLAYBACK_FILTER_TAPS / 2;
+const PLAYBACK_FILTER_CUTOFF_HZ = 10_300;
+const playbackFilter = Float64Array.from({ length: PLAYBACK_FILTER_TAPS }, (_, index) => {
+  const distance = index - (PLAYBACK_FILTER_TAPS - 1) / 2;
+  const angle = 2 * Math.PI * index / (PLAYBACK_FILTER_TAPS - 1);
+  const window = 0.42 - 0.5 * Math.cos(angle) + 0.08 * Math.cos(2 * angle);
+  const frequency = 2 * Math.PI * PLAYBACK_FILTER_CUTOFF_HZ / DISCORD_INPUT_SAMPLE_RATE;
+  return window * Math.sin(frequency * distance) / (Math.PI * distance);
+});
+const playbackFilterGain = 2 / playbackFilter.reduce((sum, tap) => sum + tap, 0);
 
-  let outOffset = 0;
-  for (let i = 0; i < inputSamples; i += 1) {
-    const sample = pcm24Mono.readInt16LE(i * PCM_BYTES_PER_SAMPLE);
-
-    out.writeInt16LE(sample, outOffset);
-    out.writeInt16LE(sample, outOffset + 2);
-    out.writeInt16LE(sample, outOffset + 4);
-    out.writeInt16LE(sample, outOffset + 6);
-    outOffset += 8;
+/** Convert streamed 24 kHz mono to 48 kHz stereo with a low-pass interpolation filter. */
+export class GeminiPlaybackResampler {
+  constructor() {
+    // Mirror the circular history so both interpolation phases can use a contiguous window.
+    this.history = new Float64Array(2 * PLAYBACK_FILTER_PHASE_TAPS);
+    this.position = 0;
   }
 
-  return out;
-}
-
-/**
- * Mix multiple mono PCM frames of equal length into one frame.
- *
- * @param {Buffer[]} frames
- * @returns {Buffer}
- */
-export function mixMonoPcmFrames(frames) {
-  if (frames.length === 0) return Buffer.alloc(0);
-  if (frames.length === 1) return frames[0];
-
-  const maxLength = Math.max(...frames.map((frame) => frame.length));
-  const out = Buffer.allocUnsafe(maxLength);
-  
-  // Math.sqrt(contributors) is constant across the entire 20ms frame loop.
-  // We can't perfectly predict this if frames are different lengths, but usually they are perfectly 20ms.
-  const maxContributors = frames.length;
-  // Calculate pre-determined div factors
-  const divFactors = new Array(maxContributors + 1).fill(1);
-  for (let i = 1; i <= maxContributors; i++) {
-    divFactors[i] = Math.max(1, Math.sqrt(i));
+  reset() {
+    this.history.fill(0);
+    this.position = 0;
   }
 
-  for (let offset = 0; offset < maxLength; offset += PCM_BYTES_PER_SAMPLE) {
-    let sum = 0;
-    let contributors = 0;
+  process(pcm24Mono) {
+    const bytesPerStereoFrame = DISCORD_CHANNELS * PCM_BYTES_PER_SAMPLE;
+    const inputSamples = Math.floor(pcm24Mono.length / PCM_BYTES_PER_SAMPLE);
+    const output = Buffer.allocUnsafe(2 * inputSamples * bytesPerStereoFrame);
+    const history = this.history;
+    let position = this.position;
 
-    for (const frame of frames) {
-      if (offset + PCM_BYTES_PER_SAMPLE > frame.length) continue;
-      sum += frame.readInt16LE(offset);
-      contributors += 1;
+    for (let index = 0; index < inputSamples; index++) {
+      position = (position + PLAYBACK_FILTER_PHASE_TAPS - 1) % PLAYBACK_FILTER_PHASE_TAPS;
+      const sample = pcm24Mono.readInt16LE(index * PCM_BYTES_PER_SAMPLE);
+      history[position] = sample;
+      history[position + PLAYBACK_FILTER_PHASE_TAPS] = sample;
+
+      let even = 0;
+      let odd = 0;
+      for (let tap = 0; tap < PLAYBACK_FILTER_PHASE_TAPS; tap++) {
+        const previous = history[position + tap];
+        even += previous * playbackFilter[2 * tap];
+        odd += previous * playbackFilter[2 * tap + 1];
+      }
+
+      const firstSample = clamp16Bit(Math.round(even * playbackFilterGain));
+      const secondSample = clamp16Bit(Math.round(odd * playbackFilterGain));
+      const offset = 2 * index * bytesPerStereoFrame;
+      output.writeInt16LE(firstSample, offset);
+      output.writeInt16LE(firstSample, offset + PCM_BYTES_PER_SAMPLE);
+      output.writeInt16LE(secondSample, offset + bytesPerStereoFrame);
+      output.writeInt16LE(secondSample, offset + bytesPerStereoFrame + PCM_BYTES_PER_SAMPLE);
     }
 
-    const mixedSample = contributors > 0
-      ? clamp16Bit(Math.round(sum / divFactors[contributors]))
-      : 0;
-    out.writeInt16LE(mixedSample, offset);
+    this.position = position;
+    return output;
   }
-
-  return out;
 }
 
 /**

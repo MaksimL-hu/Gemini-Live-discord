@@ -11,14 +11,17 @@ import {
   GEMINI_INPUT_SAMPLE_RATE,
 } from '../audio/pcm.js';
 import { GeminiLiveSessionManager } from '../gemini/live-session-manager.js';
-import { MultiUserFrameMixer } from '../voice/multi-user-frame-mixer.js';
+import { SpeakerAudioReceiver } from '../voice/speaker-audio-receiver.js';
 import { waitForVoiceReady } from '../voice/connection-ready.js';
 import { DiscordOpusPlaybackQueue } from '../voice/opus-playback-queue.js';
 import { attachVoiceConnectionLifecycle } from '../voice/connection-lifecycle.js';
 import { LocalBargeInController } from './local-barge-in-controller.js';
 import { ModelAudioGate } from './model-audio-gate.js';
-import { formatSpeakerLabels } from './speaker-labels.js';
+import { getDiscordSpeaker } from './speaker-labels.js';
 import { TurnState } from './turn-state.js';
+
+const MAX_REPLY_WAIT_MS = 5_000;
+const MAX_FRAMES_PER_TICK = 5;
 
 export class DiscordGeminiVoiceBridge {
   /**
@@ -45,15 +48,15 @@ export class DiscordGeminiVoiceBridge {
     });
     this.modelAudioGate = new ModelAudioGate();
 
-    this.turnFinishTimer = null;
+    this.previousTurnEndedAt = 0;
+    this.replyWaitUntil = 0;
 
-    this.inputCodec = new OpusEncoder(DISCORD_INPUT_SAMPLE_RATE, DISCORD_CHANNELS);
     this.outputCodec = new OpusEncoder(DISCORD_INPUT_SAMPLE_RATE, DISCORD_CHANNELS);
 
-    this.mixer = null;
+    this.speakerReceiver = null;
     this.playback = null;
     this.geminiSession = null;
-    this.mixerTicker = null;
+    this.audioTicker = null;
     this.ttsBuffer = '';
   }
 
@@ -70,7 +73,7 @@ export class DiscordGeminiVoiceBridge {
     this.attachDiscordReceiver();
     this.attachPlaybackQueue();
     this.attachGeminiSession();
-    this.startMixerLoop();
+    this.startAudioLoop();
     this.playback.start();
 
     await waitForVoiceReady(this.connection, this.guildId);
@@ -84,6 +87,7 @@ export class DiscordGeminiVoiceBridge {
       isDestroyed: () => this.destroyed,
       onVoiceReadyChanged: (ready) => {
         this.voiceReady = ready;
+        if (ready) this.playback?.startPlaybackIfReady();
       },
       onUnrecoverableDisconnect: async () => {
         await this.stop();
@@ -93,16 +97,15 @@ export class DiscordGeminiVoiceBridge {
   }
 
   attachDiscordReceiver() {
-    this.mixer = new MultiUserFrameMixer({
+    this.speakerReceiver = new SpeakerAudioReceiver({
       receiver: this.connection.receiver,
-      inputCodec: this.inputCodec,
+      createDecoder: () => new OpusEncoder(DISCORD_INPUT_SAMPLE_RATE, DISCORD_CHANNELS),
       speechEndMs: config.discordSpeechEndMs,
-      queueCapFrames: config.mixerSpeakerQueueCapFrames,
+      queueCapFrames: config.discordSpeakerQueueCapFrames,
       shouldAcceptUser: (userId) => this.canAcceptSpeaker(userId),
       log: (scope, ...args) => this.log(scope, ...args),
-      guildId: this.guildId,
     });
-    this.mixer.start();
+    this.speakerReceiver.start();
   }
 
   attachPlaybackQueue() {
@@ -110,6 +113,7 @@ export class DiscordGeminiVoiceBridge {
       getConnection: () => this.connection,
       isVoiceReady: () => this.voiceReady,
       outputCodec: this.outputCodec,
+      voicePitchSemitones: config.voicePitchSemitones,
       maxPacketQueueFrames: config.playbackPacketQueueMaxFrames,
       log: (scope, ...args) => this.log(scope, ...args),
     });
@@ -136,6 +140,7 @@ export class DiscordGeminiVoiceBridge {
     const serverContent = message.serverContent;
     if (!serverContent) return;
 
+    this.maybeReleaseStaleModelAudioGate();
     const shouldDropModelAudio = this.modelAudioGate.shouldDropModelAudio();
 
     if (serverContent.outputTranscription?.text && !shouldDropModelAudio) {
@@ -146,6 +151,7 @@ export class DiscordGeminiVoiceBridge {
       this.flushTtsBuffer({ interrupted: true });
       this.clearServerBargeInWait();
       this.interruptPlayback();
+      return;
     }
 
     if (serverContent.turnComplete) {
@@ -153,12 +159,13 @@ export class DiscordGeminiVoiceBridge {
       this.clearServerBargeInWait();
     }
 
-    this.maybeReleaseStaleModelAudioGate();
+    if (serverContent.turnComplete || serverContent.waitingForInput) {
+      this.replyWaitUntil = 0;
+    }
 
     if (serverContent.inputTranscription?.text) {
-      this.clearServerBargeInWait();
-      this.turnState.setTranscriptionContextFromCurrentTurn();
-      this.log('stt', `${this.getSpeakerLabel()}: ${serverContent.inputTranscription.text}`);
+      // Input transcripts arrive separately from the audio turns.
+      this.log('stt', serverContent.inputTranscription.text);
     }
 
     if (shouldDropModelAudio) return;
@@ -169,6 +176,9 @@ export class DiscordGeminiVoiceBridge {
       if (!inlineData?.data) continue;
       if (inlineData.mimeType && !inlineData.mimeType.startsWith('audio/')) continue;
       this.pushGeminiAudioChunk(Buffer.from(inlineData.data, 'base64'));
+    }
+    if (serverContent.generationComplete || serverContent.turnComplete) {
+      this.playback?.finishGeminiAudio();
     }
   }
 
@@ -184,31 +194,39 @@ export class DiscordGeminiVoiceBridge {
     this.ttsBuffer = '';
   }
 
-  startMixerLoop() {
-    if (this.mixerTicker) return;
-
-    // Use a self-correcting timer or event-based loop via AudioPlayer clock bounds
-    // to eliminate basic interval drift. However, since the AudioPlayer runs independently,
-    // we use a more resilient timeout loop.
+  startAudioLoop() {
+    if (this.audioTicker) return;
     const loop = () => {
       if (this.destroyed) return;
-      if (this.voiceReady && this.geminiSession?.ready && this.mixer) {
-        this.flushMixedUserAudioFrame();
+      if (this.voiceReady && this.geminiSession?.ready && this.speakerReceiver) {
+        this.flushSpeakerAudio();
       }
-      this.mixerTicker = setTimeout(loop, DISCORD_FRAME_MS);
+      this.audioTicker = setTimeout(loop, DISCORD_FRAME_MS);
     };
-    
-    this.mixerTicker = setTimeout(loop, DISCORD_FRAME_MS);
+
+    this.audioTicker = setTimeout(loop, DISCORD_FRAME_MS);
   }
 
-  flushMixedUserAudioFrame() {
-    const mixedFrame = this.mixer.collectMixedFrame();
-    if (!mixedFrame) {
-      this.maybeScheduleTurnFinish();
-      return;
+  flushSpeakerAudio() {
+    const turn = this.speakerReceiver.peekTurn();
+    if (!turn) return;
+
+    // Let the answer finish before forwarding speech that overlapped the preceding speaker.
+    const queuedDuringPreviousTurn = turn.startedAt <= this.previousTurnEndedAt;
+    const replyInProgress = Date.now() < this.replyWaitUntil || this.playback?.isActive();
+    if (!this.turnState.turnSentAudio && queuedDuringPreviousTurn && replyInProgress) return;
+
+    const frameCount = Math.min(turn.frames.length, MAX_FRAMES_PER_TICK);
+    for (let frameIndex = 0; frameIndex < frameCount; frameIndex++) {
+      this.forwardSpeakerFrame(turn.frames.shift(), turn.userId);
     }
 
-    const { pcm16Mono, speakerIds } = mixedFrame;
+    if (turn.ended && turn.frames.length === 0 && Date.now() >= this.turnState.turnMinForwardUntil) {
+      this.finishSpeakerTurn();
+    }
+  }
+
+  forwardSpeakerFrame(pcm16Mono, userId) {
     const playbackActive = this.playback?.isActive() ?? false;
 
     this.bargeInController.armIfPlaybackStartedBeforeTurn(
@@ -217,7 +235,7 @@ export class DiscordGeminiVoiceBridge {
     );
 
     if (playbackActive && this.bargeInController.bargeInMode) {
-      const decision = this.bargeInController.evaluateFrame(pcm16Mono, speakerIds);
+      const decision = this.bargeInController.evaluateFrame(pcm16Mono, userId);
       if (decision.action === 'hold') {
         return;
       }
@@ -228,63 +246,50 @@ export class DiscordGeminiVoiceBridge {
 
         this.interruptPlayback();
 
-        for (const chunk of decision.preRollChunks || []) {
-          this.sendAudioChunkToGemini(chunk.pcm16Mono, chunk.speakerIds);
+        for (const chunk of decision.preRollChunks) {
+          this.sendAudioChunkToGemini(chunk, userId);
         }
         return;
       }
     }
 
-    this.sendAudioChunkToGemini(pcm16Mono, speakerIds);
+    this.sendAudioChunkToGemini(pcm16Mono, userId);
   }
 
-  maybeScheduleTurnFinish() {
-    if (!this.turnState.turnSentAudio || !this.mixer) return;
-    if (this.turnFinishTimer) return;
-    if (this.mixer.hasBufferedAudio()) return;
-    if (this.mixer.hasActiveStreams()) return;
-
-    const finalizeTurn = () => {
-      this.turnFinishTimer = null;
-      if (!this.turnState.turnSentAudio || !this.mixer) return;
-      if (this.mixer.hasBufferedAudio()) return;
-      if (this.mixer.hasActiveStreams()) return;
-
-      if (this.geminiSession?.ready) {
-        this.sendRealtime({ audioStreamEnd: true });
-      }
-
-      this.completeCurrentTurn();
-    };
-
-    const waitMs = Math.max(0, this.turnState.turnMinForwardUntil - Date.now());
-    if (waitMs === 0) {
-      finalizeTurn();
-      return;
+  finishSpeakerTurn() {
+    if (this.turnState.turnSentAudio && this.geminiSession.sendRealtime({ audioStreamEnd: true })) {
+      this.previousTurnEndedAt = Date.now();
+      this.replyWaitUntil = this.previousTurnEndedAt + MAX_REPLY_WAIT_MS;
     }
-
-    this.turnFinishTimer = setTimeout(finalizeTurn, waitMs);
+    this.speakerReceiver.removeTurn();
+    this.turnState.reset();
+    this.bargeInController.reset();
   }
 
-  sendAudioChunkToGemini(pcm16Mono, speakerIds = []) {
+  sendAudioChunkToGemini(pcm16Mono, userId) {
     if (!this.geminiSession?.ready) return;
 
-    this.turnState.markAudioSent(speakerIds);
-
-    if (this.modelAudioGate.isAwaitingServerAck()) {
-      this.turnState.extendMinForward(config.localBargeInMinForwardMs);
+    if (!this.turnState.turnSentAudio) {
+      const speaker = getDiscordSpeaker({
+        userId,
+        voiceChannel: this.voiceChannel,
+        client: this.client,
+      });
+      if (!this.geminiSession.setSpeaker(speaker)) return;
     }
 
-    this.sendRealtime({
+    const sent = this.geminiSession.sendRealtime({
       audio: {
         data: pcm16Mono.toString('base64'),
         mimeType: `audio/pcm;rate=${GEMINI_INPUT_SAMPLE_RATE}`,
       },
     });
-  }
-
-  sendRealtime(payload) {
-    this.geminiSession?.sendRealtime(payload);
+    if (sent) {
+      this.turnState.turnSentAudio = true;
+      if (this.modelAudioGate.isAwaitingServerAck()) {
+        this.turnState.extendMinForward(config.localBargeInMinForwardMs);
+      }
+    }
   }
 
   pushGeminiAudioChunk(pcm24Mono) {
@@ -303,29 +308,11 @@ export class DiscordGeminiVoiceBridge {
     this.modelAudioGate.maybeReleaseStaleModelAudioGate(config.serverInterruptFallbackMs);
   }
 
-  getSpeakerLabel() {
-    return formatSpeakerLabels({
-      speakerIds: this.turnState.getSpeakerIdsForLabel(),
-      voiceChannel: this.voiceChannel,
-      client: this.client,
-    });
-  }
-
-  completeCurrentTurn() {
-    this.turnState.completeCurrentTurn();
-    this.bargeInController.reset();
-  }
-
   resetTurnState() {
-    if (this.turnFinishTimer) {
-      clearTimeout(this.turnFinishTimer);
-      this.turnFinishTimer = null;
-    }
-
+    this.previousTurnEndedAt = 0;
+    this.replyWaitUntil = 0;
     this.turnState.reset();
     this.bargeInController.reset();
-
-    this.mixer?.reset();
   }
 
   async resetForGeminiReconnect() {
@@ -333,6 +320,7 @@ export class DiscordGeminiVoiceBridge {
     this.clearServerBargeInWait();
     this.interruptPlayback();
     this.resetTurnState();
+    this.speakerReceiver?.reset();
   }
 
   async reconnectGemini(options = {}) {
@@ -347,9 +335,9 @@ export class DiscordGeminiVoiceBridge {
   async stop() {
     this.destroyed = true;
 
-    if (this.mixerTicker) {
-      clearTimeout(this.mixerTicker);
-      this.mixerTicker = null;
+    if (this.audioTicker) {
+      clearTimeout(this.audioTicker);
+      this.audioTicker = null;
     }
 
     if (this.detachConnectionLifecycle) {
@@ -361,7 +349,7 @@ export class DiscordGeminiVoiceBridge {
     this.flushTtsBuffer({ interrupted: true });
     this.interruptPlayback();
     this.resetTurnState();
-    this.mixer?.stop();
+    this.speakerReceiver?.stop();
     this.playback?.stop();
 
     await this.geminiSession?.stop();
@@ -375,16 +363,14 @@ export class DiscordGeminiVoiceBridge {
     }
 
     try {
-      this.inputCodec?.delete?.();
       this.outputCodec?.delete?.();
     } catch (error) {
       this.log('voice', 'Failed to cleanup opus codecs', error);
     }
 
-    this.inputCodec = null;
     this.outputCodec = null;
     this.connection = null;
-    this.mixer = null;
+    this.speakerReceiver = null;
     this.playback = null;
     this.geminiSession = null;
   }

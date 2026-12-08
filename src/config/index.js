@@ -78,19 +78,30 @@ function loadSystemPromptFromFile(projectRootDir) {
 }
 
 const defaultSystemPrompt = [
-  'You are a casual friend chatting naturally with one or more users in this Discord voice channel.',
-  'Keep the conversation warm, expressive, and relaxed to maintain a natural social flow.',
+  'Тебя зовут Kitsune. Ты дружелюбная голосовая помощница и собеседница в Discord.',
+  'Говори по-русски мягким, звонким голосом с лёгкой детской мультяшной интонацией.',
+  'Произноси слова разборчиво и в умеренном темпе. Свистящие и шипящие произноси естественно.',
+  'Подбирай интонацию под настроение собеседника.',
+  'Отвечай кратко и по существу. Если человек просит помощи, предложи понятный следующий шаг. Если вопрос неясен, задай один короткий уточняющий вопрос.',
+  'Учитывай, о чём уже говорили. Поддерживай беседу уместным вопросом или лёгкой шуткой и давай участникам время договорить.',
+  'Если собеседник расстроен, откликнись с сочувствием и предложи помощь. Если чего-то не знаешь, скажи об этом прямо.',
+  'В групповом разговоре обращайся к участнику по имени, когда это помогает понять, кому ты отвечаешь.',
 ].join(' ');
 
 const projectRootDir = getProjectRootDir();
 const fileSystemPrompt = loadSystemPromptFromFile(projectRootDir);
+const speakerQueueEnv = process.env.DISCORD_SPEAKER_QUEUE_CAP_FRAMES === undefined
+  ? 'MIXER_SPEAKER_QUEUE_CAP_FRAMES'
+  : 'DISCORD_SPEAKER_QUEUE_CAP_FRAMES';
 
 export const config = {
   discordToken: requireEnv('DISCORD_TOKEN'),
   geminiApiKey: requireEnv('GEMINI_API_KEY', ['GOOGLE_API_KEY']),
   suppressRoutineActionLogs: getBool('SUPPRESS_ROUTINE_ACTION_LOGS', false),
-  model: getString('GEMINI_MODEL', 'gemini-3.1-flash-live-preview'),
-  voiceName: getString('GEMINI_VOICE_NAME', 'Pulcherrima'),
+  model: getString('GEMINI_MODEL', 'gemini-4-live'),
+  voiceName: getString('GEMINI_VOICE_NAME', 'Achernar'),
+  voiceLanguageCode: getString('GEMINI_LANGUAGE_CODE'),
+  voicePitchSemitones: getIntInRange('VOICE_PITCH_SEMITONES', 0, 0, 6),
   systemPrompt: fileSystemPrompt?.text ?? getString('GEMINI_SYSTEM_PROMPT', defaultSystemPrompt),
   systemPromptSource: fileSystemPrompt ? `file:${fileSystemPrompt.path}` : 'env_or_default',
   // Accepted range: 100-5000 ms.
@@ -142,8 +153,8 @@ export const config = {
   geminiReconnectBaseDelayMs: getIntInRange('GEMINI_RECONNECT_BASE_DELAY_MS', 1_000, 100, 10_000),
   // Accepted range: 1000-120000 ms.
   geminiReconnectMaxDelayMs: getIntInRange('GEMINI_RECONNECT_MAX_DELAY_MS', 30_000, 1_000, 120_000),
-  // Accepted range: 10-500 frames.
-  mixerSpeakerQueueCapFrames: getIntInRange('MIXER_SPEAKER_QUEUE_CAP_FRAMES', 50, 10, 500),
+  // Accepted range: 10-3000 frames. This is a per-turn buffer for overlapping speakers.
+  discordSpeakerQueueCapFrames: getIntInRange(speakerQueueEnv, 1_000, 10, 3_000),
   // Accepted range: 1-30 seconds worth of 20ms frames.
   playbackPacketQueueMaxFrames: getIntInRange('PLAYBACK_PACKET_QUEUE_MAX_FRAMES', 600, 50, 1_500),
   projectRootDir,
